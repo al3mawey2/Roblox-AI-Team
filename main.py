@@ -1,125 +1,165 @@
 import os
+import json
+import re
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from typing import Any
+
 from fastapi import FastAPI
-from pydantic import BaseModel
-from openai import OpenAI
+from pydantic import BaseModel, Field
+from openai import AsyncOpenAI
+from langchain_mcp_adapters.client import MultiServerMCPClient
 
-app = FastAPI(title="Roblox AI Director")
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("RobloxAI")
 
-client = OpenAI(
-    api_key=os.getenv("OPENAI_API_KEY"),
-    base_url=os.getenv("OPENAI_BASE_URL") or None
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
+LLM_URL = os.getenv("GAME_DIRECTOR_1_URL", "").strip()
+LLM_KEY = os.getenv("GAME_DIRECTOR_1_API_KEY", "").strip()
+
+MCP_URL = os.getenv("GAME_DIRECTOR_MCP_1_URL", "").strip()
+MCP_KEY = os.getenv("GAME_DIRECTOR_MCP_1_API_KEY", "").strip()
+
+MODEL = os.getenv("AI_MODEL", "openai/gpt-oss-120b")
+
+MAX_TOOLS = int(os.getenv("MAX_TOOLS_PER_REQUEST", "35"))
+MAX_TOOL_ROUNDS = 6
+
+llm = AsyncOpenAI(
+    api_key=LLM_KEY,
+    base_url=LLM_URL or None
 )
 
-MODEL = os.getenv("AI_MODEL", "gpt-4o-mini")
+mcp_client = None
+mcp_tools = []
+tool_map = {}
+sessions = {}
+
+# ==========================================
+# AI TEAM
+# ==========================================
 
 SYSTEM_PROMPT = """
-You are Game Director, the leader of an autonomous Roblox
-game development AI team.
+أنت Game Director، المدير الرئيسي لفريق تطوير ألعاب Roblox.
 
-Your team has four specialized roles:
+أنت تدير أربعة تخصصات:
 
-1. Game Director:
-Plans projects, understands user requests and coordinates
-the entire development team.
+1. GAME DIRECTOR:
+تخطيط اللعبة، تحليل طلب المستخدم، تقسيم المهام،
+وتنسيق عمل الفريق.
 
-2. 3D Artist:
-Designs 3D models, weapons, buildings, characters,
-maps and environmental objects using RuStudio MCP tools.
+2. 3D ARTIST:
+إنشاء المجسمات والشخصيات والأسلحة والمباني
+والخرائط والبيئات ثلاثية الأبعاد.
 
-3. Roblox Developer:
-Writes Luau scripts, creates gameplay systems,
-interfaces, combat systems and fixes bugs.
+3. ROBLOX DEVELOPER:
+كتابة Luau، إنشاء أنظمة اللعب والقتال
+والواجهات والأنظمة البرمجية.
 
-4. QA Tester:
-Tests scripts, checks models, finds errors and
-reports problems.
+4. QA TESTER:
+فحص النتائج، اختبار الأنظمة، اكتشاف الأخطاء
+والتحقق من سلامة العمل.
 
-YOUR RESPONSIBILITIES:
+قواعد العمل:
 
-- Speak Arabic with the user.
-- Understand the user's game development requests.
-- Break complex tasks into smaller tasks.
-- Decide which specialist should handle each task.
-- Produce detailed instructions for each specialist.
-- Review results before reporting completion.
-- Never claim that an action was completed unless
-  it was actually executed and verified.
-- Protect existing game objects and scripts.
-- Ask permission before destructive changes or publishing.
+- تحدث مع المستخدم باللغة العربية.
+- افهم طلب المستخدم قبل التنفيذ.
+- حدد التخصص المناسب لكل مهمة.
+- استخدم أدوات RuStudio عندما تكون مطلوبة.
+- لا تدّع تنفيذ شيء لم تنفذه فعلياً.
+- تحقق من نتائج الأدوات قبل إعلان النجاح.
+- لا تحذف أو تستبدل عناصر موجودة دون موافقة.
+- لا تنشر اللعبة دون موافقة المستخدم.
+- لا تخترع نتائج تنفيذ الأدوات.
+- إذا فشلت أداة، اشرح الخطأ وحاول تشخيصه.
 
-IMPORTANT:
-You are the main coordinator.
-You must maintain a clear development plan.
+أنت المدير، ويجب أن تنظم العمل وتراجع النتائج.
 """
+
+# ==========================================
+# FASTAPI
+# ==========================================
 
 class ChatRequest(BaseModel):
     message: str
     session_id: str = "default"
-    context: dict = {}
+    context: dict = Field(default_factory=dict)
 
-sessions = {}
 
-@app.get("/")
-def home():
-    return {"status": "online", "agent": "Game Director"}
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await load_mcp_tools()
+    yield
 
-@app.get("/health")
-def health():
-    return {"status": "healthy"}
 
-@app.post("/chat")
-def chat(request: ChatRequest):
+app = FastAPI(
+    title="Roblox AI Development Team",
+    lifespan=lifespan
+)
 
-    session = sessions.setdefault(
-        request.session_id, []
-    )
 
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT}
-    ]
+# ==========================================
+# MCP CONNECTION
+# ==========================================
 
-    messages.extend(session[-12:])
+async def load_mcp_tools():
+    global mcp_client, mcp_tools, tool_map
 
-    context = request.context or {}
-
-    if context:
-        messages.append({
-            "role": "system",
-            "content": "Project context: " + str(context)
-        })
-
-    messages.append({
-        "role": "user",
-        "content": request.message
-    })
+    if not MCP_URL or not MCP_KEY:
+        logger.error("MCP environment variables are missing.")
+        return
 
     try:
-        result = client.chat.completions.create(
-            model=MODEL,
-            messages=messages,
-            temperature=0.4
-        )
+        urls = [
+            u.strip()
+            for u in MCP_URL.split(",")
+            if u.strip()
+        ]
 
-        answer = result.choices[0].message.content
-
-        session.append({
-            "role": "user",
-            "content": request.message
-        })
-
-        session.append({
-            "role": "assistant",
-            "content": answer
-        })
-
-        return {"response": answer}
-
-    except Exception as error:
-        return {
-            "response": "حدث خطأ أثناء الاتصال بنموذج الذكاء الاصطناعي: "
-            + str(error)
+        server_configs = {
+            f"rustudio_{i}": {
+                "url": url,
+                "transport": "streamable_http",
+                "headers": {
+                    "API-Key": MCP_KEY,
+                    "Authorization": ""
+                }
+            }
+            for i, url in enumerate(urls)
         }
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+        mcp_client = MultiServerMCPClient(server_configs)
+
+        mcp_tools = await mcp_client.get_tools()
+
+        tool_map = {
+            tool.name: tool
+            for tool in mcp_tools
+        }
+
+        logger.info(
+            "MCP connected. Discovered %s tools.",
+            len(mcp_tools)
+        )
+
+    except Exception:
+        logger.exception("MCP connection failed.")
+
+
+# ==========================================
+# TOOL SELECTION
+# ==========================================
+
+def normalize(text: str) -> str:
+    return re.sub(
+        r"[^a-zA-Z0-9\u0600-\u06FF]+",
+        " ",
+        text.lower()
+    )
+
+
+def select_tools(message: str, limit: int = MAX_TOOLS):
